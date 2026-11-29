@@ -226,3 +226,12 @@ if __name__ == "__main__":
         f.write(output_json)
 
     print(f"\nتم حفظ النتيجة في الملف: {output_file}")
+
+    # أمر ffmpeg جاهز للنسخ (يفضَّل رابط master)
+    streams = [v for v in data.get("videos", []) if v["format"] in ("m3u8", "mp4")]
+    if streams:
+        best = next((v for v in streams if "master" in v["url"].lower()), streams[0])
+        print("\nأمر التحميل (انسخه كما هو):\n")
+        print(
+            f'ffmpeg -headers "Referer: {best["referer"]}" -i "{best["url"]}" -c copy video.mp4'
+        )
