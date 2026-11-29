@@ -82,7 +82,22 @@ def collect(page_url, wait_seconds, headless, max_embeds):
             }
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless)
+        browser = None
+        # الأفضل استخدام Chrome أو Edge المثبَّت، وإلا المتصفح المرفق مع Playwright
+        for channel in ("chrome", "msedge", None):
+            try:
+                if channel:
+                    browser = p.chromium.launch(channel=channel, headless=headless)
+                else:
+                    browser = p.chromium.launch(headless=headless)
+                break
+            except Exception:
+                continue
+        if browser is None:
+            raise RuntimeError(
+                "لم يتم العثور على متصفح. ثبّت Google Chrome أو Microsoft Edge، "
+                "أو شغّل: python -m playwright install chromium"
+            )
         context = browser.new_context(user_agent=USER_AGENT)
 
         current = {"referer": page_url, "source": "page"}
