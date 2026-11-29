@@ -18,10 +18,12 @@ def extract_video_links(page_url: str) -> dict:
     try:
         response = requests.get(page_url, headers=headers, timeout=15)
         response.raise_for_status()
-        html_content = response.text
+        html_content = (
+            response.text.replace("\\/", "/").replace("&amp;", "&")
+        )
 
         # البحث باستخدام التعبير النمطي (Regex)
-        pattern = r'(https?://[^\s"'<>]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>]*)?)'
+        pattern = r"""(https?://[^\s"'<>]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>]*)?)"""
         found_links = re.findall(pattern, html_content, re.IGNORECASE)
 
         # البحث داخل وسوم HTML
