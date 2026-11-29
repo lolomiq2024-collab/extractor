@@ -136,6 +136,7 @@
     <div class="output-header">
         <span>النتيجة بصيغة JSON:</span>
         <div>
+            <button class="secondary-btn" id="followBtn" onclick="followIframes()" style="display:none">تتبّع الـ iframes</button>
             <button class="secondary-btn" onclick="copyJson()">نسخ JSON</button>
             <button class="secondary-btn" onclick="downloadJson()">تحميل ملف .json</button>
         </div>
@@ -216,23 +217,16 @@
         return result;
     }
 
-    async function extractVideos() {
-        const outputEl = document.getElementById('jsonOutput');
-        outputEl.textContent = "جاري البحث واستخراج الروابط...";
+    let lastResult = null;
 
-        if (currentMode === 'html') {
-            const html = document.getElementById('htmlInput').value;
-            const result = parseLinksFromText(html);
-            outputEl.textContent = JSON.stringify(result, null, 4);
-            return;
-        }
+    function showResult(result) {
+        lastResult = result;
+        document.getElementById('jsonOutput').textContent = JSON.stringify(result, null, 4);
+        const hasEmbeds = (result.iframes || []).some(u => /^https?:/i.test(u));
+        document.getElementById('followBtn').style.display = hasEmbeds ? 'inline-block' : 'none';
+    }
 
-        const url = document.getElementById('pageUrl').value.trim();
-        if (!url) {
-            outputEl.textContent = JSON.stringify({ error: "يرجى إدخال رابط صحيح" }, null, 4);
-            return;
-        }
-
+    async function fetchViaProxies(url) {
         const proxies = [
             u => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
             u => `https://corsproxy.io/?${encodeURIComponent(u)}`,
@@ -250,6 +244,57 @@
                 if (text && text.length > 0) { html = text; break; }
             } catch (err) { lastErr = err; }
         }
+        return { html, lastErr };
+    }
+
+    async function followIframes() {
+        if (!lastResult) return;
+        const outputEl = document.getElementById('jsonOutput');
+        const embeds = (lastResult.iframes || []).filter(u => /^https?:/i.test(u)).slice(0, 12);
+        outputEl.textContent = `جاري فحص ${embeds.length} مشغّل مضمَّن...`;
+
+        const results = await Promise.all(embeds.map(async embed => {
+            const { html, lastErr } = await fetchViaProxies(embed);
+            if (html === null) {
+                return { embed, status: "فشل الجلب: " + (lastErr ? lastErr.message : "unknown"), videos: [] };
+            }
+            const parsed = parseLinksFromText(html, embed);
+            return { embed, status: "ok", videos: parsed.videos };
+        }));
+
+        const seen = new Set(lastResult.videos.map(v => v.url));
+        const merged = { ...lastResult, videos: [...lastResult.videos] };
+        delete merged.note;
+        results.forEach(r => r.videos.forEach(v => {
+            if (!seen.has(v.url)) { seen.add(v.url); merged.videos.push({ ...v, embed: r.embed }); }
+        }));
+        merged.total_found = merged.videos.length;
+        merged.embeds_checked = results.map(r => ({ embed: r.embed, status: r.status, new_links: r.videos.length }));
+        if (!merged.videos.length) {
+            merged.note = "لم تظهر روابط داخل المشغّلات. غالباً لا يظهر الرابط إلا عند التشغيل أو تحجبه الوكلاء العامّة؛ استخدم extractor.py على جهازك.";
+        }
+        showResult(merged);
+        document.getElementById('followBtn').style.display = 'none';
+    }
+
+    async function extractVideos() {
+        const outputEl = document.getElementById('jsonOutput');
+        outputEl.textContent = "جاري البحث واستخراج الروابط...";
+
+        if (currentMode === 'html') {
+            const html = document.getElementById('htmlInput').value;
+            const result = parseLinksFromText(html);
+            showResult(result);
+            return;
+        }
+
+        const url = document.getElementById('pageUrl').value.trim();
+        if (!url) {
+            outputEl.textContent = JSON.stringify({ error: "يرجى إدخال رابط صحيح" }, null, 4);
+            return;
+        }
+
+        const { html, lastErr } = await fetchViaProxies(url);
 
         if (html === null) {
             outputEl.textContent = JSON.stringify({
@@ -259,7 +304,7 @@
             }, null, 4);
             return;
         }
-        outputEl.textContent = JSON.stringify(parseLinksFromText(html, url), null, 4);
+        showResult(parseLinksFromText(html, url));
     }
 
     function copyJson() {

@@ -1,12 +1,37 @@
+import argparse
 import json
 import re
-import sys
+from urllib.parse import urljoin
+
 from playwright.sync_api import sync_playwright
 
 VIDEO_PATTERN = re.compile(
-    r"""https?://[^\s"'<>]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>]*)?""",
+    r"""https?://[^\s"'<>\\]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>\\]*)?""",
     re.IGNORECASE,
 )
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+
+# عناصر شائعة لزر التشغيل في المشغّلات المختلفة
+PLAY_SELECTORS = [
+    ".jw-icon-display",
+    ".vjs-big-play-button",
+    ".plyr__control--overlaid",
+    ".fp-play",
+    ".play-button",
+    ".play-btn",
+    ".play",
+    "[aria-label*='play' i]",
+    "[title*='play' i]",
+    "button",
+    "video",
+    "#player",
+    "body",
+]
 
 
 def detect_format(url: str) -> str:
@@ -18,61 +43,164 @@ def detect_format(url: str) -> str:
     return "mp4"
 
 
-def extract_live_links(page_url: str, wait_seconds: int = 8, headless: bool = True) -> dict:
+def clean(text: str) -> str:
+    return text.replace("\\/", "/").replace("\\u002F", "/").replace("&amp;", "&")
+
+
+def try_play(page, rounds: int = 2) -> None:
+    """يحاول تشغيل الفيديو في الصفحة وفي كل الإطارات (iframes)."""
+    for _ in range(rounds):
+        for frame in page.frames:
+            # تشغيل مباشر عبر عنصر video إن وُجد
+            try:
+                frame.evaluate(
+                    "() => document.querySelectorAll('video').forEach(v => "
+                    "{ v.muted = true; const p = v.play(); if (p) p.catch(() => {}); })"
+                )
+            except Exception:
+                pass
+            for selector in PLAY_SELECTORS:
+                try:
+                    frame.click(selector, timeout=800, force=True)
+                    break
+                except Exception:
+                    continue
+        page.wait_for_timeout(1500)
+
+
+def collect(page_url, wait_seconds, headless, max_embeds):
     found = {}
-    user_agent = (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/120.0.0.0 Safari/537.36"
-    )
 
+    def add(url, referer, source):
+        url = clean(url)
+        if url not in found:
+            found[url] = {
+                "url": url,
+                "format": detect_format(url),
+                "referer": referer,
+                "source": source,
+            }
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=headless)
+        context = browser.new_context(user_agent=USER_AGENT)
+
+        current = {"referer": page_url, "source": "page"}
+
+        def handle_response(response):
+            req_url = response.url
+            if VIDEO_PATTERN.search(req_url):
+                add(
+                    req_url,
+                    response.request.headers.get("referer", current["referer"]),
+                    current["source"],
+                )
+
+        context.on("response", handle_response)
+
+        page = context.new_page()
+        page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(wait_seconds * 1000)
+        try_play(page)
+
+        # الروابط الموجودة في HTML الصفحة وإطاراتها
+        embeds = []
+        for frame in page.frames:
+            try:
+                html = clean(frame.content())
+            except Exception:
+                continue
+            for m in VIDEO_PATTERN.findall(html):
+                add(m, frame.url or page_url, "page" if frame == page.main_frame else "iframe")
+            if frame != page.main_frame and frame.url.startswith("http"):
+                embeds.append(frame.url)
+
+        # روابط iframe المكتوبة في الـ HTML ولم تُحمَّل بعد
+        try:
+            for src in page.eval_on_selector_all(
+                "iframe[src]", "els => els.map(e => e.getAttribute('src'))"
+            ):
+                full = urljoin(page_url, src)
+                if full.startswith("http"):
+                    embeds.append(full)
+        except Exception:
+            pass
+
+        embeds = list(dict.fromkeys(embeds))[:max_embeds]
+
+        # فتح كل مشغّل مضمَّن مباشرة مع referer الصفحة الأصلية
+        embed_report = []
+        for embed_url in embeds:
+            before = len(found)
+            current["referer"] = embed_url
+            current["source"] = embed_url
+            sub = context.new_page()
+            try:
+                sub.set_extra_http_headers({"Referer": page_url})
+                sub.goto(embed_url, wait_until="domcontentloaded", timeout=25000)
+                sub.wait_for_timeout(min(wait_seconds, 5) * 1000)
+                try_play(sub)
+                for frame in sub.frames:
+                    try:
+                        html = clean(frame.content())
+                    except Exception:
+                        continue
+                    for m in VIDEO_PATTERN.findall(html):
+                        add(m, embed_url, embed_url)
+                status = "ok"
+            except Exception as exc:
+                status = f"error: {exc}".splitlines()[0]
+            finally:
+                try:
+                    sub.close()
+                except Exception:
+                    pass
+            embed_report.append(
+                {"embed": embed_url, "new_links": len(found) - before, "status": status}
+            )
+
+        browser.close()
+
+    return list(found.values()), embed_report
+
+
+def extract_live_links(
+    page_url: str, wait_seconds: int = 8, headless: bool = True, max_embeds: int = 10
+) -> dict:
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=headless)
-            context = browser.new_context(user_agent=user_agent)
-            page = context.new_page()
-
-            def handle_response(response):
-                req_url = response.url
-                if VIDEO_PATTERN.search(req_url) and req_url not in found:
-                    found[req_url] = {
-                        "url": req_url,
-                        "format": detect_format(req_url),
-                        "referer": response.request.headers.get("referer", page_url),
-                    }
-
-            page.on("response", handle_response)
-            page.goto(page_url, wait_until="domcontentloaded", timeout=25000)
-            page.wait_for_timeout(wait_seconds * 1000)
-
-            html = page.content()
-            for match in VIDEO_PATTERN.findall(html):
-                if match not in found:
-                    found[match] = {
-                        "url": match,
-                        "format": detect_format(match),
-                        "referer": page_url,
-                    }
-
-            browser.close()
-
-        videos = list(found.values())
-        return {
+        videos, embed_report = collect(page_url, wait_seconds, headless, max_embeds)
+        result = {
             "source_url": page_url,
             "total_found": len(videos),
             "videos": videos,
         }
-
+        if embed_report:
+            result["embeds_checked"] = embed_report
+        if not videos:
+            result["note"] = (
+                "لم يتم العثور على روابط. جرّب زيادة --wait أو شغّل مع --show "
+                "لمشاهدة المتصفح والضغط على زر التشغيل يدوياً."
+            )
+        return result
     except Exception as exc:
-        return {
-            "source_url": page_url,
-            "error": str(exc),
-        }
+        return {"source_url": page_url, "error": str(exc)}
 
 
 if __name__ == "__main__":
-    target_url = sys.argv[1].strip() if len(sys.argv) > 1 else input("أدخل رابط الصفحة: ").strip()
-    data = extract_live_links(target_url)
+    parser = argparse.ArgumentParser(description="استخراج روابط الفيديو الحية (mp4 / m3u8 / m3u)")
+    parser.add_argument("url", nargs="?", help="رابط الصفحة")
+    parser.add_argument("--wait", type=int, default=8, help="ثواني الانتظار بعد فتح الصفحة")
+    parser.add_argument("--max-embeds", type=int, default=10, help="أقصى عدد من المشغّلات المضمَّنة")
+    parser.add_argument("--show", action="store_true", help="إظهار نافذة المتصفح")
+    args = parser.parse_args()
+
+    target_url = (args.url or input("أدخل رابط الصفحة: ")).strip()
+    data = extract_live_links(
+        target_url,
+        wait_seconds=args.wait,
+        headless=not args.show,
+        max_embeds=args.max_embeds,
+    )
     output_json = json.dumps(data, indent=4, ensure_ascii=False)
 
     print("\nالنتيجة بصيغة JSON:")
