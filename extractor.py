@@ -5,18 +5,22 @@ from urllib.parse import urljoin
 
 from playwright.sync_api import sync_playwright
 
-VIDEO_PATTERN = re.compile(
-    r"""https?://[^\s"'<>\\]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>\\]*)?""",
+VIDEO_URL_PATTERN = re.compile(
+    r"""https?://[^\s"'<>\\]+?(?:\.(?:mp4|m3u8|m3u|mpd)|/(?:playlist|master|manifest)(?:\.m3u8|\.mpd)?)(?:\?[^\s"'<>\\]*)?""",
+    re.IGNORECASE,
+)
+
+STREAM_HINT_PATTERN = re.compile(
+    r"""(?:\.m3u8|\.mpd|\.mp4|\.m3u|/playlist|/master|/manifest|mime=video|video/mp4|application/vnd\.apple\.mpegurl|application/dash\+xml)""",
     re.IGNORECASE,
 )
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/120.0.0.0 Safari/537.36"
+    "Chrome/124.0.0.0 Safari/537.36"
 )
 
-# عناصر شائعة لزر التشغيل في المشغّلات المختلفة
 PLAY_SELECTORS = [
     ".jw-icon-display",
     ".vjs-big-play-button",
@@ -30,15 +34,16 @@ PLAY_SELECTORS = [
     "button",
     "video",
     "#player",
-    "body",
 ]
 
 
-def detect_format(url: str) -> str:
-    lower = url.lower()
-    if ".m3u8" in lower:
+def detect_format(url: str, mime_or_type: str = "") -> str:
+    combined = f"{url} {mime_or_type}".lower()
+    if ".m3u8" in combined or "mpegurl" in combined:
         return "m3u8"
-    if ".m3u" in lower:
+    if ".mpd" in combined or "dash+xml" in combined:
+        return "mpd"
+    if ".m3u" in combined:
         return "m3u"
     return "mp4"
 
@@ -47,11 +52,19 @@ def clean(text: str) -> str:
     return text.replace("\\/", "/").replace("\\u002F", "/").replace("&amp;", "&")
 
 
+def attach_popup_guard(page) -> None:
+    def on_popup(popup):
+        try:
+            popup.close()
+        except Exception:
+            pass
+    page.on("popup", on_popup)
+
+
 def try_play(page, rounds: int = 2) -> None:
-    """يحاول تشغيل الفيديو في الصفحة وفي كل الإطارات (iframes)."""
+    """يحاول تشغيل الفيديو في الصفحة وفي كل الإطارات (iframes) دون إغراق الصفحة بالنقر على body."""
     for _ in range(rounds):
         for frame in page.frames:
-            # تشغيل مباشر عبر عنصر video إن وُجد
             try:
                 frame.evaluate(
                     "() => document.querySelectorAll('video').forEach(v => "
@@ -61,29 +74,46 @@ def try_play(page, rounds: int = 2) -> None:
                 pass
             for selector in PLAY_SELECTORS:
                 try:
-                    frame.click(selector, timeout=800, force=True)
-                    break
+                    loc = frame.locator(selector).first
+                    if loc.count() > 0:
+                        loc.click(timeout=700, force=True)
+                        break
                 except Exception:
                     continue
-        page.wait_for_timeout(1500)
+        page.wait_for_timeout(1200)
 
 
 def collect(page_url, wait_seconds, headless, max_embeds):
     found = {}
 
-    def add(url, referer, source):
-        url = clean(url)
+    def add(url, referer, source, headers=None, fmt=None):
+        url = clean(url).strip()
+        if not url.startswith(("http://", "https://")):
+            return
+        hdrs = headers or {}
+        resolved_referer = hdrs.get("referer") or hdrs.get("Referer") or referer
+        cookie_val = hdrs.get("cookie") or hdrs.get("Cookie") or ""
+        ua_val = hdrs.get("user-agent") or hdrs.get("User-Agent") or USER_AGENT
+
         if url not in found:
-            found[url] = {
+            entry = {
                 "url": url,
-                "format": detect_format(url),
-                "referer": referer,
+                "format": fmt or detect_format(url),
+                "referer": resolved_referer,
+                "user_agent": ua_val,
                 "source": source,
             }
+            if cookie_val:
+                entry["cookie"] = cookie_val
+            found[url] = entry
+        else:
+            if not found[url].get("referer") and resolved_referer:
+                found[url]["referer"] = resolved_referer
+            if cookie_val and not found[url].get("cookie"):
+                found[url]["cookie"] = cookie_val
 
     with sync_playwright() as p:
         browser = None
-        # الأفضل استخدام Chrome أو Edge المثبَّت، وإلا المتصفح المرفق مع Playwright
         for channel in ("chrome", "msedge", None):
             try:
                 if channel:
@@ -98,58 +128,75 @@ def collect(page_url, wait_seconds, headless, max_embeds):
                 "لم يتم العثور على متصفح. ثبّت Google Chrome أو Microsoft Edge، "
                 "أو شغّل: python -m playwright install chromium"
             )
-        context = browser.new_context(user_agent=USER_AGENT)
+        context = browser.new_context(user_agent=USER_AGENT, ignore_https_errors=True)
 
         current = {"referer": page_url, "source": "page"}
 
-        def handle_response(response):
-            req_url = response.url
-            if VIDEO_PATTERN.search(req_url):
+        def handle_request(request):
+            req_url = request.url
+            req_type = request.resource_type
+            if VIDEO_URL_PATTERN.search(req_url) or (
+                req_type in ("media", "xhr", "fetch") and STREAM_HINT_PATTERN.search(req_url)
+            ):
                 add(
                     req_url,
-                    response.request.headers.get("referer", current["referer"]),
+                    current["referer"],
                     current["source"],
+                    headers=request.headers,
                 )
 
+        def handle_response(response):
+            resp_url = response.url
+            ct = response.headers.get("content-type", "")
+            if VIDEO_URL_PATTERN.search(resp_url) or STREAM_HINT_PATTERN.search(f"{resp_url} {ct}"):
+                add(
+                    resp_url,
+                    current["referer"],
+                    current["source"],
+                    headers=response.request.headers,
+                    fmt=detect_format(resp_url, ct),
+                )
+
+        context.on("request", handle_request)
         context.on("response", handle_response)
 
         page = context.new_page()
+        attach_popup_guard(page)
         page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(wait_seconds * 1000)
         try_play(page)
 
-        # الروابط الموجودة في HTML الصفحة وإطاراتها
         embeds = []
         for frame in page.frames:
             try:
                 html = clean(frame.content())
             except Exception:
                 continue
-            for m in VIDEO_PATTERN.findall(html):
+            for m in VIDEO_URL_PATTERN.findall(html):
                 add(m, frame.url or page_url, "page" if frame == page.main_frame else "iframe")
             if frame != page.main_frame and frame.url.startswith("http"):
                 embeds.append(frame.url)
 
-        # روابط iframe المكتوبة في الـ HTML ولم تُحمَّل بعد
         try:
             for src in page.eval_on_selector_all(
                 "iframe[src]", "els => els.map(e => e.getAttribute('src'))"
             ):
-                full = urljoin(page_url, src)
-                if full.startswith("http"):
-                    embeds.append(full)
+                if src:
+                    full = urljoin(page_url, src.strip())
+                    if full.startswith("http"):
+                        embeds.append(full)
         except Exception:
             pass
 
         embeds = list(dict.fromkeys(embeds))[:max_embeds]
 
-        # فتح كل مشغّل مضمَّن مباشرة مع referer الصفحة الأصلية
         embed_report = []
         for embed_url in embeds:
             before = len(found)
             current["referer"] = embed_url
             current["source"] = embed_url
             sub = context.new_page()
+            attach_popup_guard(sub)
             try:
                 sub.set_extra_http_headers({"Referer": page_url})
                 sub.goto(embed_url, wait_until="domcontentloaded", timeout=25000)
@@ -160,7 +207,7 @@ def collect(page_url, wait_seconds, headless, max_embeds):
                         html = clean(frame.content())
                     except Exception:
                         continue
-                    for m in VIDEO_PATTERN.findall(html):
+                    for m in VIDEO_URL_PATTERN.findall(html):
                         add(m, embed_url, embed_url)
                 status = "ok"
             except Exception as exc:
@@ -202,7 +249,7 @@ def extract_live_links(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="استخراج روابط الفيديو الحية (mp4 / m3u8 / m3u)")
+    parser = argparse.ArgumentParser(description="استخراج روابط الفيديو الحية (mp4 / m3u8 / m3u / mpd)")
     parser.add_argument("url", nargs="?", help="رابط الصفحة")
     parser.add_argument("--wait", type=int, default=8, help="ثواني الانتظار بعد فتح الصفحة")
     parser.add_argument("--max-embeds", type=int, default=10, help="أقصى عدد من المشغّلات المضمَّنة")
@@ -227,11 +274,12 @@ if __name__ == "__main__":
 
     print(f"\nتم حفظ النتيجة في الملف: {output_file}")
 
-    # أمر ffmpeg جاهز للنسخ (يفضَّل رابط master)
-    streams = [v for v in data.get("videos", []) if v["format"] in ("m3u8", "mp4")]
+    streams = [v for v in data.get("videos", []) if v["format"] in ("m3u8", "mp4", "mpd")]
     if streams:
         best = next((v for v in streams if "master" in v["url"].lower()), streams[0])
         print("\nأمر التحميل (انسخه كما هو):\n")
+        cookie_part = f' -headers "Cookie: {best[\"cookie\"]}"' if best.get("cookie") else ""
         print(
-            f'ffmpeg -headers "Referer: {best["referer"]}" -i "{best["url"]}" -c copy video.mp4'
+            f'ffmpeg -user_agent "{best.get(\"user_agent\", USER_AGENT)}" '
+            f'-headers "Referer: {best[\"referer\"]}"{cookie_part} -i "{best[\"url\"]}" -c copy video.mp4'
         )
