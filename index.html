@@ -118,13 +118,13 @@
 <div class="container">
     <h1>مستخرج روابط الفيديو المباشرة (JSON)</h1>
     <div class="tabs">
-        <button class="tab-btn active" onclick="switchTab('url')">عبر رابط الصفحة (URL)</button>
-        <button class="tab-btn" onclick="switchTab('html')">عبر كود المصدر (HTML)</button>
+        <button class="tab-btn active" onclick="switchTab('url', event)">عبر رابط الصفحة (URL)</button>
+        <button class="tab-btn" onclick="switchTab('html', event)">عبر كود المصدر (HTML)</button>
     </div>
 
     <div id="url-tab" class="input-group">
         <input type="url" id="pageUrl" placeholder="https://example.com/video-page">
-        <p class="note">ملاحظة: في حال منع الموقع الوصول المباشر بسبب قيود CORS، استخدم تبويب "كود المصدر (HTML)" أو أداة Python المرفقة.</p>
+        <p class="note">ملاحظة: في حال منع الموقع الوصول المباشر بسبب قيود CORS أو تحميل الروابط ديناميكياً عبر JS، استخدم سكربت Python المحدّث (Playwright) أو تبويب HTML.</p>
     </div>
 
     <div id="html-tab" class="input-group" style="display:none;">
@@ -146,60 +146,34 @@
 <script>
     let currentMode = 'url';
 
-    function switchTab(mode) {
+    function switchTab(mode, event) {
         currentMode = mode;
         document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
-        event.target.classList.add('active');
+        if (event && event.target) event.target.classList.add('active');
         document.getElementById('url-tab').style.display = mode === 'url' ? 'block' : 'none';
         document.getElementById('html-tab').style.display = mode === 'html' ? 'block' : 'none';
     }
 
-    function normalizeText(text) {
-        return text
-            .replace(/\\u002f/gi, '/')
-            .replace(/\\u0026/gi, '&')
-            .replace(/\\\//g, '/')
-            .replace(/&amp;/g, '&')
-            .replace(/&#x2F;/gi, '/');
-    }
+    function parseLinksFromText(text, baseUrl = '') {
+        const regex = /(https?:\/\/[^\s"'<>]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>]*)?)/gi;
+        const matches = text.match(regex) || [];
 
-    function parseLinksFromText(rawText, baseUrl = '') {
-        const text = normalizeText(rawText);
-        const EXT = /\.(mp4|m3u8|m3u)(\?|#|$)/i;
-        const found = [];
-
-        const resolve = (u) => {
-            u = u.trim();
-            if (u.startsWith('//')) u = 'https:' + u;
-            try { return baseUrl ? new URL(u, baseUrl).href : u; } catch (e) { return u; }
-        };
-
-        // 1) absolute and protocol-relative links anywhere in the text
-        const regex = /((?:https?:)?\/\/[^\s"'<>\\()]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>\\()]*)?)/gi;
-        (text.match(regex) || []).forEach(m => found.push(resolve(m)));
-
-        // 2) any attribute value in the DOM that points to a video file (src, href, data-*, ...)
-        const doc = new DOMParser().parseFromString(text, 'text/html');
-        doc.querySelectorAll('*').forEach(el => {
-            for (const attr of el.attributes) {
-                if (EXT.test(attr.value) && !/\s/.test(attr.value.trim())) {
-                    found.push(resolve(attr.value));
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(text, 'text/html');
+        doc.querySelectorAll('video, source, a').forEach(el => {
+            const src = el.getAttribute('src') || el.getAttribute('href');
+            if (src && /\.(mp4|m3u8|m3u)(\?|$)/i.test(src)) {
+                try {
+                    const fullUrl = baseUrl ? new URL(src, baseUrl).href : src;
+                    matches.push(fullUrl);
+                } catch (e) {
+                    matches.push(src);
                 }
             }
         });
 
-        // 3) relative paths inside quotes in scripts, e.g. "file":"/media/v.mp4"
-        const relRegex = /["'](\/?[\w\-./%]+\.(?:mp4|m3u8|m3u)(?:\?[^"'\s]*)?)["']/gi;
-        let m;
-        while ((m = relRegex.exec(text)) !== null) {
-            if (baseUrl || /^https?:/i.test(m[1])) found.push(resolve(m[1]));
-        }
-
-        const uniqueLinks = [...new Set(found)];
-        const iframes = [...new Set([...doc.querySelectorAll('iframe[src]')]
-            .map(f => resolve(f.getAttribute('src'))))];
-
-        const result = {
+        const uniqueLinks = [...new Set(matches)];
+        return {
             source_url: baseUrl || "HTML_Direct_Input",
             total_found: uniqueLinks.length,
             videos: uniqueLinks.map(link => {
@@ -209,11 +183,6 @@
                 return { url: link, format: format };
             })
         };
-        if (!uniqueLinks.length) {
-            result.note = "لم يتم العثور على روابط مباشرة. غالباً يتم تحميل الفيديو عبر JavaScript أو داخل iframe. افتح أدوات المطور (F12) > Network وابحث عن m3u8 أو mp4 ثم الصق المصدر هنا.";
-        }
-        if (iframes.length) result.iframes = iframes;
-        return result;
     }
 
     async function extractVideos() {
@@ -233,33 +202,22 @@
             return;
         }
 
-        const proxies = [
-            u => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
-            u => `https://corsproxy.io/?${encodeURIComponent(u)}`,
-            u => `https://api.codetabs.com/v1/proxy/?quest=${encodeURIComponent(u)}`
-        ];
-        let html = null, lastErr = null;
-        for (const make of proxies) {
-            try {
-                const ctrl = new AbortController();
-                const t = setTimeout(() => ctrl.abort(), 12000);
-                const response = await fetch(make(url), { signal: ctrl.signal });
-                clearTimeout(t);
-                if (!response.ok) throw new Error("HTTP " + response.status);
-                const text = await response.text();
-                if (text && text.length > 0) { html = text; break; }
-            } catch (err) { lastErr = err; }
-        }
+        try {
+            const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(url)}`;
+            const response = await fetch(proxyUrl);
+            const data = await response.json();
 
-        if (html === null) {
+            if (!data.contents) throw new Error("تعذر جلب محتوى الصفحة.");
+
+            const result = parseLinksFromText(data.contents, url);
+            outputEl.textContent = JSON.stringify(result, null, 4);
+        } catch (err) {
             outputEl.textContent = JSON.stringify({
-                error: "تعذر جلب الصفحة (قيود CORS أو منع الوكلاء العامّين).",
-                solution: "افتح الصفحة، اضغط Ctrl+U لنسخ كود المصدر والصقه في تبويب HTML، أو استخدم extractor.py",
-                details: lastErr ? lastErr.message : "unknown"
+                error: "فشل الجلب المباشر بسبب قيود حماية الموقع (CORS).",
+                solution: "انسخ كود المصدر (Ctrl+U) والصقه في تبويب HTML، أو استخدم extractor.py المحدّث مع Playwright.",
+                details: err.message
             }, null, 4);
-            return;
         }
-        outputEl.textContent = JSON.stringify(parseLinksFromText(html, url), null, 4);
     }
 
     function copyJson() {

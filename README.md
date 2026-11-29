@@ -1,42 +1,25 @@
 # مستخرج روابط الفيديو المباشرة (Video Link Extractor)
 
-أداة خفيفة لاستخراج روابط ملفات الفيديو المباشرة بصيغ (`mp4`, `m3u`, `m3u8`) من صفحات الويب وتصديرها بصيغة **JSON**.
+أداة لاستخراج روابط ملفات الفيديو المباشرة بصيغ (`mp4`, `m3u`, `m3u8`) من صفحات الويب وتصديرها بصيغة **JSON**، مع دعم التقاط الروابط المؤقتة الحية عبر متصفح Playwright عند كل تشغيل.
 
 ## محتويات المستودع
-- `index.html`: واجهة ويب تفاعلية تعمل مباشرة في المتصفح (ويمكن استضافتها مجاناً عبر GitHub Pages).
-- `extractor.py`: سكربت Python للتشغيل المحلي عبر سطر الأوامر (يتجاوز قيود CORS الخاصة بالمتصفحات).
+- `index.html`: واجهة ويب تفاعلية تعمل في المتصفح (ويمكن نشرها عبر GitHub Pages).
+- `extractor.py`: سكربت Python يفتح الصفحة في متصفح Chromium لالتقاط طلبات الشبكة الحية للروابط المؤقتة (`mp4`, `m3u8`, `m3u`) مع حفظ المرجع (`referer`).
 - `requirements.txt`: المكتبات المطلوبة لتشغيل سكربت Python.
 
 ## طريقة الاستخدام
 
-### 1. عبر المتصفح (Web UI)
-يمكنك فتح ملف `index.html` مباشرة في متصفحك، أو تفعيل **GitHub Pages** من إعدادات المستودع (Settings > Pages) للحصول على رابط مباشر للأداة.
-
-### 2. عبر بايثون (Python CLI)
-1. ثبّت المتطلبات:
+### 1. عبر بايثون (التقاط الروابط المؤقتة الحية)
+1. ثبّت المتطلبات ومتصفح Chromium:
 ```bash
 pip install -r requirements.txt
+playwright install chromium
 ```
-2. شغّل الأداة:
+2. شغّل الأداة في كل مرة تحتاج فيها إلى رابط حديث:
 ```bash
 python extractor.py "https://example.com/video-page"
 ```
-سيتم عرض النتائج على الشاشة وحفظها تلقائياً في ملف `extracted_videos.json`.
+سيتم عرض النتائج بصيغة JSON وحفظها في `extracted_videos.json`.
 
-## مثال على المخرجات (JSON)
-```json
-{
-    "source_url": "https://example.com/video-page",
-    "total_found": 2,
-    "videos": [
-        {
-            "url": "https://cdn.example.com/stream/playlist.m3u8",
-            "format": "m3u8"
-        },
-        {
-            "url": "https://cdn.example.com/files/video.mp4",
-            "format": "mp4"
-        }
-    ]
-}
-```
+### 2. عبر المتصفح (Web UI)
+يمكن فتح `index.html` أو تفعيل **GitHub Pages** من إعدادات المستودع (`Settings > Pages`).

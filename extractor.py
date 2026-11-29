@@ -1,78 +1,85 @@
-import re
 import json
+import re
 import sys
-import requests
-from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from playwright.sync_api import sync_playwright
+
+VIDEO_PATTERN = re.compile(
+    r"""https?://[^\s"'<>]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>]*)?""",
+    re.IGNORECASE,
+)
 
 
-def extract_video_links(page_url: str) -> dict:
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
-        )
-    }
+def detect_format(url: str) -> str:
+    lower = url.lower()
+    if ".m3u8" in lower:
+        return "m3u8"
+    if ".m3u" in lower:
+        return "m3u"
+    return "mp4"
+
+
+def extract_live_links(page_url: str, wait_seconds: int = 8, headless: bool = True) -> dict:
+    found = {}
+    user_agent = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    )
 
     try:
-        response = requests.get(page_url, headers=headers, timeout=15)
-        response.raise_for_status()
-        html_content = (
-            response.text.replace("\\/", "/").replace("&amp;", "&")
-        )
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=headless)
+            context = browser.new_context(user_agent=user_agent)
+            page = context.new_page()
 
-        # البحث باستخدام التعبير النمطي (Regex)
-        pattern = r"""(https?://[^\s"'<>]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>]*)?)"""
-        found_links = re.findall(pattern, html_content, re.IGNORECASE)
+            def handle_response(response):
+                req_url = response.url
+                if VIDEO_PATTERN.search(req_url) and req_url not in found:
+                    found[req_url] = {
+                        "url": req_url,
+                        "format": detect_format(req_url),
+                        "referer": response.request.headers.get("referer", page_url),
+                    }
 
-        # البحث داخل وسوم HTML
-        soup = BeautifulSoup(html_content, "html.parser")
-        for tag in soup.find_all(["video", "source", "a"]):
-            src = tag.get("src") or tag.get("href")
-            if src and any(ext in src.lower() for ext in [".mp4", ".m3u8", ".m3u"]):
-                full_url = urljoin(page_url, src)
-                found_links.append(full_url)
+            page.on("response", handle_response)
+            page.goto(page_url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(wait_seconds * 1000)
 
-        # إزالة التكرار مع الحفاظ على الترتيب
-        unique_links = list(dict.fromkeys(found_links))
+            html = page.content()
+            for match in VIDEO_PATTERN.findall(html):
+                if match not in found:
+                    found[match] = {
+                        "url": match,
+                        "format": detect_format(match),
+                        "referer": page_url,
+                    }
 
-        videos = []
-        for link in unique_links:
-            lower_link = link.lower()
-            if ".m3u8" in lower_link:
-                fmt = "m3u8"
-            elif ".m3u" in lower_link:
-                fmt = "m3u"
-            else:
-                fmt = "mp4"
+            browser.close()
 
-            videos.append({"url": link, "format": fmt})
-
+        videos = list(found.values())
         return {
             "source_url": page_url,
             "total_found": len(videos),
             "videos": videos,
         }
 
-    except Exception as e:
-        return {"source_url": page_url, "error": str(e)}
+    except Exception as exc:
+        return {
+            "source_url": page_url,
+            "error": str(exc),
+        }
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        target_url = sys.argv[1].strip()
-    else:
-        target_url = input("أدخل رابط الصفحة: ").strip()
-
-    data = extract_video_links(target_url)
-    json_output = json.dumps(data, indent=4, ensure_ascii=False)
+    target_url = sys.argv[1].strip() if len(sys.argv) > 1 else input("أدخل رابط الصفحة: ").strip()
+    data = extract_live_links(target_url)
+    output_json = json.dumps(data, indent=4, ensure_ascii=False)
 
     print("\nالنتيجة بصيغة JSON:")
-    print(json_output)
+    print(output_json)
 
     output_file = "extracted_videos.json"
     with open(output_file, "w", encoding="utf-8") as f:
-        f.write(json_output)
+        f.write(output_json)
 
     print(f"\nتم حفظ النتيجة في الملف: {output_file}")
