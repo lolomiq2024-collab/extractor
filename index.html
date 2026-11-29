@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>مستخرج روابط الفيديو (MP4 / M3U / M3U8)</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #0f172a;
+            color: #f8fafc;
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            justify-content: center;
+        }
+        .container {
+            max-width: 800px;
+            width: 100%;
+            background: #1e293b;
+            padding: 25px;
+            border-radius: 12px;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.3);
+        }
+        h1 {
+            margin-top: 0;
+            color: #38bdf8;
+            font-size: 1.6rem;
+        }
+        .tabs {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 15px;
+        }
+        .tab-btn {
+            background: #334155;
+            color: #cbd5e1;
+            border: none;
+            padding: 10px 16px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: bold;
+        }
+        .tab-btn.active {
+            background: #0284c7;
+            color: white;
+        }
+        .input-group {
+            margin-bottom: 15px;
+        }
+        input[type="url"], textarea {
+            width: 100%;
+            padding: 12px;
+            border-radius: 8px;
+            border: 1px solid #475569;
+            background: #0f172a;
+            color: #f8fafc;
+            font-size: 14px;
+            box-sizing: border-box;
+            direction: ltr;
+        }
+        textarea {
+            height: 140px;
+            resize: vertical;
+        }
+        button.action-btn {
+            background: #10b981;
+            color: white;
+            border: none;
+            padding: 12px 20px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 15px;
+            font-weight: bold;
+            width: 100%;
+        }
+        button.action-btn:hover {
+            background: #059669;
+        }
+        .output-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-top: 20px;
+            margin-bottom: 8px;
+        }
+        .secondary-btn {
+            background: #475569;
+            color: white;
+            border: none;
+            padding: 6px 12px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 13px;
+        }
+        .secondary-btn:hover {
+            background: #64748b;
+        }
+        pre {
+            background: #020617;
+            padding: 15px;
+            border-radius: 8px;
+            overflow-x: auto;
+            direction: ltr;
+            text-align: left;
+            color: #a7f3d0;
+            border: 1px solid #334155;
+            min-height: 150px;
+        }
+        .note {
+            font-size: 13px;
+            color: #94a3b8;
+            margin-top: 8px;
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>مستخرج روابط الفيديو المباشرة (JSON)</h1>
+    <div class="tabs">
+        <button class="tab-btn active" onclick="switchTab('url')">عبر رابط الصفحة (URL)</button>
+        <button class="tab-btn" onclick="switchTab('html')">عبر كود المصدر (HTML)</button>
+    </div>
+
+    <div id="url-tab" class="input-group">
+        <input type="url" id="pageUrl" placeholder="https://example.com/video-page">
+        <p class="note">ملاحظة: في حال منع الموقع الوصول المباشر بسبب قيود CORS، استخدم تبويب "كود المصدر (HTML)" أو أداة Python المرفقة.</p>
+    </div>
+
+    <div id="html-tab" class="input-group" style="display:none;">
+        <textarea id="htmlInput" placeholder="الصق كود مصدر الصفحة (View Page Source) هنا..."></textarea>
+    </div>
+
+    <button class="action-btn" onclick="extractVideos()">استخراج الروابط</button>
+
+    <div class="output-header">
+        <span>النتيجة بصيغة JSON:</span>
+        <div>
+            <button class="secondary-btn" onclick="copyJson()">نسخ JSON</button>
+            <button class="secondary-btn" onclick="downloadJson()">تحميل ملف .json</button>
+        </div>
+    </div>
+    <pre id="jsonOutput">{}</pre>
+</div>
+
+<script>
+    let currentMode = 'url';
+
+    function switchTab(mode) {
+        currentMode = mode;
+        document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
+        event.target.classList.add('active');
+        document.getElementById('url-tab').style.display = mode === 'url' ? 'block' : 'none';
+        document.getElementById('html-tab').style.display = mode === 'html' ? 'block' : 'none';
+    }
+
+    function parseLinksFromText(text, baseUrl = '') {
+        const regex = /(https?:\/\/[^\s"'<>]+?\.(?:mp4|m3u8|m3u)(?:\?[^\s"'<>]*)?)/gi;
+        const matches = text.match(regex) || [];
+        
+        // Check relative links in HTML tags
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(text, 'text/html');
+        doc.querySelectorAll('video, source, a').forEach(el => {
+            const src = el.getAttribute('src') || el.getAttribute('href');
+            if (src && /\.(mp4|m3u8|m3u)(\?|$)/i.test(src)) {
+                try {
+                    const fullUrl = baseUrl ? new URL(src, baseUrl).href : src;
+                    matches.push(fullUrl);
+                } catch (e) {
+                    matches.push(src);
+                }
+            }
+        });
+
+        const uniqueLinks = [...new Set(matches)];
+        return {
+            source_url: baseUrl || "HTML_Direct_Input",
+            total_found: uniqueLinks.length,
+            videos: uniqueLinks.map(link => {
+                let format = "mp4";
+                if (link.toLowerCase().includes(".m3u8")) format = "m3u8";
+                else if (link.toLowerCase().includes(".m3u")) format = "m3u";
+                return { url: link, format: format };
+            })
+        };
+    }
+
+    async function extractVideos() {
+        const outputEl = document.getElementById('jsonOutput');
+        outputEl.textContent = "جاري البحث واستخراج الروابط...";
+
+        if (currentMode === 'html') {
+            const html = document.getElementById('htmlInput').value;
+            const result = parseLinksFromText(html);
+            outputEl.textContent = JSON.stringify(result, null, 4);
+            return;
+        }
+
+        const url = document.getElementById('pageUrl').value.trim();
+        if (!url) {
+            outputEl.textContent = JSON.stringify({ error: "يرجى إدخال رابط صحيح" }, null, 4);
+            return;
+        }
+
+        try {
+            // Using a public CORS proxy fallback for browser demonstration
+            const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(url)}`;
+            const response = await fetch(proxyUrl);
+            const data = await response.json();
+            
+            if (!data.contents) throw new Error("تعذر جلب محتوى الصفحة.");
+            
+            const result = parseLinksFromText(data.contents, url);
+            outputEl.textContent = JSON.stringify(result, null, 4);
+        } catch (err) {
+            outputEl.textContent = JSON.stringify({
+                error: "فشل الجلب المباشر بسبب قيود حماية الموقع (CORS).",
+                solution: "انسخ كود المصدر (Ctrl+U) والصقه في تبويب HTML، أو استخدم ملف extractor.py",
+                details: err.message
+            }, null, 4);
+        }
+    }
+
+    function copyJson() {
+        const text = document.getElementById('jsonOutput').textContent;
+        navigator.clipboard.writeText(text);
+        alert("تم نسخ كود JSON!");
+    }
+
+    function downloadJson() {
+        const text = document.getElementById('jsonOutput').textContent;
+        const blob = new Blob([text], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "extracted_videos.json";
+        a.click();
+    }
+</script>
+</body>
+</html>
